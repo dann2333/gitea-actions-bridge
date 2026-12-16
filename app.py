@@ -11,6 +11,8 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 DEFAULT_RUNNER_LABELS = "ubuntu-latest,ubuntu-24.04-arm,windows-latest,macos-latest"
+DEFAULT_WORKFLOW = "runner.yml"
+DEFAULT_REF = "main"
 
 
 def parse_label_map(raw_labels, fallback_label="github-hosted"):
@@ -31,8 +33,33 @@ def parse_label_map(raw_labels, fallback_label="github-hosted"):
     return mapping
 
 
-def make_handler(secret, token, repository, workflow, ref="main", label="github-hosted",
-                 db_path="bridge.db", labels=None, input_name=None):
+def config_from_env(environ=None):
+    env = os.environ if environ is None else environ
+    required = ("WEBHOOK_SECRET", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
+    missing = [name for name in required if not env.get(name)]
+    if missing:
+        raise SystemExit("Missing environment variables: " + ", ".join(missing))
+    raw_labels = env.get("RUNNER_LABELS")
+    legacy_label = env.get("RUNNER_LABEL")
+    if raw_labels is None:
+        raw_labels = legacy_label if legacy_label else DEFAULT_RUNNER_LABELS
+    return {
+        "secret": env["WEBHOOK_SECRET"],
+        "token": env["GITHUB_TOKEN"],
+        "repository": env["GITHUB_REPOSITORY"],
+        "workflow": env.get("GITHUB_WORKFLOW") or DEFAULT_WORKFLOW,
+        "ref": env.get("GITHUB_REF") or DEFAULT_REF,
+        "label": legacy_label or "github-hosted",
+        "db_path": env.get("SQLITE_PATH") or "bridge.db",
+        "labels": raw_labels,
+        "input_name": env.get("RUNNER_INPUT_NAME", "runner"),
+        "host": env.get("HOST") or "0.0.0.0",
+        "port": int(env.get("PORT") or "8080"),
+    }
+
+
+def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAULT_REF,
+                 label="github-hosted", db_path="bridge.db", labels=None, input_name=None):
     owner, repo = repository.split("/")
     url = "https://api.github.com/repos/{}/{}/actions/workflows/{}/dispatches".format(
         quote(owner, safe=""), quote(repo, safe=""), quote(workflow, safe="")
@@ -164,19 +191,17 @@ def make_handler(secret, token, repository, workflow, ref="main", label="github-
 
 
 if __name__ == "__main__":
-    required = ("WEBHOOK_SECRET", "GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_WORKFLOW")
-    missing = [name for name in required if not os.environ.get(name)]
-    if missing:
-        raise SystemExit("Missing environment variables: " + ", ".join(missing))
-    raw_labels = os.getenv("RUNNER_LABELS")
-    legacy_label = os.getenv("RUNNER_LABEL")
-    if raw_labels is None:
-        raw_labels = legacy_label if legacy_label else DEFAULT_RUNNER_LABELS
-    handler = make_handler(*(os.environ[name] for name in required),
-                           ref=os.getenv("GITHUB_REF", "main"),
-                           label=legacy_label or "github-hosted",
-                           db_path=os.getenv("SQLITE_PATH", "bridge.db"),
-                           labels=raw_labels,
-                           input_name=os.getenv("RUNNER_INPUT_NAME", "runner"))
-    print("Listening on :8080", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8080), handler).serve_forever()
+    cfg = config_from_env()
+    handler = make_handler(
+        cfg["secret"],
+        cfg["token"],
+        cfg["repository"],
+        workflow=cfg["workflow"],
+        ref=cfg["ref"],
+        label=cfg["label"],
+        db_path=cfg["db_path"],
+        labels=cfg["labels"],
+        input_name=cfg["input_name"],
+    )
+    print(f"Listening on {cfg['host']}:{cfg['port']}", flush=True)
+    ThreadingHTTPServer((cfg["host"], cfg["port"]), handler).serve_forever()
