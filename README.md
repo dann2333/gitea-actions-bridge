@@ -16,10 +16,14 @@ GITHUB_TOKEN=替换成GitHub令牌
 GITHUB_REPOSITORY=你的账号/运行器仓库
 GITHUB_WORKFLOW=runner.yml
 GITHUB_REF=main
-RUNNER_LABEL=github-hosted
+RUNNER_LABELS=ubuntu-latest,ubuntu-24.04-arm,windows-latest,macos-latest
+RUNNER_INPUT_NAME=runner
 ```
 
-GitHub 令牌使用 fine-grained PAT，只授权目标仓库，权限 `Actions: Read and write`。目标 workflow 必须已在默认分支定义 `workflow_dispatch`，并负责启动一次性 Gitea Runner。这里的 `GITHUB_REPOSITORY` 是**接收触发的仓库**，不一定是本项目。
+- `RUNNER_LABELS`：逗号分隔的路由标签列表，默认为 `ubuntu-latest,ubuntu-24.04-arm,windows-latest,macos-latest`。支持可选的 `source:target` 映射格式（例如 `gitea-arm:ubuntu-24.04-arm`），按 job `labels` 中首个匹配项映射为目标 runner 标签；未设置 `RUNNER_LABELS` 时仍兼容旧变量 `RUNNER_LABEL`。
+- `RUNNER_INPUT_NAME`：触发 `workflow_dispatch` 时传入目标 runner 标签的 `inputs` 字段名，默认为 `runner`；若设为空字符串则仅发送 `ref`，不附带 `inputs`。
+
+GitHub 令牌使用 fine-grained PAT，只授权目标仓库，权限 `Actions: Read and write`。目标 workflow 必须已在默认分支定义 `workflow_dispatch`（若使用默认 `RUNNER_INPUT_NAME=runner`，需同时声明对应 `inputs`），并负责启动一次性 Gitea Runner。这里的 `GITHUB_REPOSITORY` 是**接收触发的仓库**，不一定是本项目。
 
 ```sh
 docker run -d --name gitea-gh-bridge --restart unless-stopped \
@@ -36,13 +40,13 @@ Gitea 28.4.0 仓库设置 → Webhooks → Gitea：
 - POST、`application/json`。
 - Secret：与 `WEBHOOK_SECRET` 相同；不需要配置 Authorization。
 - 自定义事件：只勾选 Workflow Job。
-- Gitea 构建 job 使用 `runs-on: github-hosted`（或修改 `RUNNER_LABEL`）。
+- Gitea 构建 job 的 `runs-on` 使用 `RUNNER_LABELS` 中配置的源标签（默认支持 `ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`、`macos-latest`）。
 
 同机容器也可通过私有 Docker 网络互通，无需公开端口；此时 webhook URL 使用服务名而非 `127.0.0.1`。若 Gitea 阻止访问私网 webhook，按其配置仅允许具体中转主机，不要开放任意目的地。
 
 ## 行为与限制
 
-- HMAC-SHA256 校验原始请求体；只转发固定 `{"ref":"main"}`，不转发源码、仓库名或 Gitea token。
+- HMAC-SHA256 校验原始请求体；仅向 GitHub 转发 `ref`（以及在配置 `RUNNER_INPUT_NAME` 时通过 `inputs` 传递映射后的 runner 标签），不转发源码、仓库名或 Gitea token。
 - `/health` 返回 200；触发成功且已落库返回 202，忽略/已成功重复返回 200，签名错误返回 401，执行中或结果不确定返回 409，上游失败返回 502，数据库故障返回 503。
 - SQLite 按目标 workflow/ref、Gitea 仓库 ID、job ID、attempt 去重，重启后仍有效。先提交 `pending`，再请求 GitHub，成功后写为 `sent`；不同任务可并发请求 GitHub，同一任务只允许一个请求进入。
 - 明确的 GitHub 4xx 拒绝（408 除外）释放记录，修正配置后可重投。不自动重试。超时、网络错误、5xx、进程崩溃或成功后落库失败会留下 `pending`，再次投递返回 409，**不会自动再次触发**。
@@ -83,5 +87,3 @@ PYTHON
 ```sh
 python3 -m unittest -v
 ```
-
-依据：[Gitea webhook](https://docs.gitea.com/usage/repository/webhooks/)、[GitHub workflow dispatch](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)。
