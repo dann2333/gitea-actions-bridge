@@ -10,14 +10,37 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+DEFAULT_RUNNER_LABELS = "ubuntu-latest,ubuntu-24.04-arm,windows-latest,macos-latest"
+
+
+def parse_label_map(raw_labels, fallback_label="github-hosted"):
+    if raw_labels is None:
+        return {fallback_label: fallback_label} if fallback_label else {}
+    mapping = {}
+    for entry in raw_labels.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if ":" in item:
+            source, target = item.split(":", 1)
+            source, target = source.strip(), target.strip()
+        else:
+            source = target = item
+        if source and target and source not in mapping:
+            mapping[source] = target
+    return mapping
+
 
 def make_handler(secret, token, repository, workflow, ref="main", label="github-hosted",
-                 db_path="bridge.db"):
+                 db_path="bridge.db", labels=None, input_name=None):
     owner, repo = repository.split("/")
     url = "https://api.github.com/repos/{}/{}/actions/workflows/{}/dispatches".format(
         quote(owner, safe=""), quote(repo, safe=""), quote(workflow, safe="")
     )
     target = url + "#" + ref
+    label_map = parse_label_map(labels, fallback_label=label)
+    if not label_map:
+        raise ValueError("At least one runner label must be configured")
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS dispatches (
             target TEXT, repo INTEGER, job INTEGER, attempt INTEGER,
@@ -83,10 +106,14 @@ def make_handler(secret, token, repository, workflow, ref="main", label="github-
             try:
                 payload = json.loads(body)
                 job = payload["workflow_job"]
-                labels = job.get("labels", [])
-                if not isinstance(labels, list):
+                job_labels = job.get("labels", [])
+                if not isinstance(job_labels, list):
                     raise ValueError()
-                if payload.get("action") != "queued" or label not in labels:
+                matched_runner = next(
+                    (label_map[item] for item in job_labels if isinstance(item, str) and item in label_map),
+                    None,
+                )
+                if payload.get("action") != "queued" or matched_runner is None:
                     return self.reply(200, "ignored")
                 # Job identity catches repeated deliveries with new delivery IDs.
                 key = (target, int(payload["repository"]["id"]), int(job["id"]),
@@ -101,7 +128,10 @@ def make_handler(secret, token, repository, workflow, ref="main", label="github-
                 if state == "sent":
                     return self.reply(200, "duplicate")
                 return self.reply(409, "dispatch pending or uncertain; check GitHub before clearing record")
-            request = Request(url, data=json.dumps({"ref": ref}).encode(), headers={
+            dispatch_body = {"ref": ref}
+            if input_name:
+                dispatch_body["inputs"] = {input_name: matched_runner}
+            request = Request(url, data=json.dumps(dispatch_body).encode(), headers={
                 "Authorization": "Bearer " + token,
                 "Accept": "application/vnd.github+json",
                 "Content-Type": "application/json",
@@ -138,9 +168,15 @@ if __name__ == "__main__":
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         raise SystemExit("Missing environment variables: " + ", ".join(missing))
+    raw_labels = os.getenv("RUNNER_LABELS")
+    legacy_label = os.getenv("RUNNER_LABEL")
+    if raw_labels is None:
+        raw_labels = legacy_label if legacy_label else DEFAULT_RUNNER_LABELS
     handler = make_handler(*(os.environ[name] for name in required),
                            ref=os.getenv("GITHUB_REF", "main"),
-                           label=os.getenv("RUNNER_LABEL", "github-hosted"),
-                           db_path=os.getenv("SQLITE_PATH", "bridge.db"))
+                           label=legacy_label or "github-hosted",
+                           db_path=os.getenv("SQLITE_PATH", "bridge.db"),
+                           labels=raw_labels,
+                           input_name=os.getenv("RUNNER_INPUT_NAME", "runner"))
     print("Listening on :8080", flush=True)
     ThreadingHTTPServer(("0.0.0.0", 8080), handler).serve_forever()
