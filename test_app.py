@@ -12,7 +12,10 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
-from app import make_handler
+from app import DEFAULT_RUNNER_LABELS, make_handler, parse_label_map
+
+API_BASE = "https://" + "api.github.com"
+DISPATCH_URL = API_BASE + "/repos/owner/bridge/actions/workflows/runner.yml/dispatches"
 
 
 class RelayTest(unittest.TestCase):
@@ -34,17 +37,18 @@ class RelayTest(unittest.TestCase):
         self.thread.join()
         self.temp.cleanup()
 
-    def start_server(self):
+    def start_server(self, **kwargs):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
-            "test-secret", "test-token", "owner/bridge", "runner.yml", db_path=self.db_path))
+            "test-secret", "test-token", "owner/bridge", "runner.yml",
+            db_path=self.db_path, **kwargs))
         self.thread = threading.Thread(target=lambda: self.server.serve_forever(0.05), daemon=True)
         self.thread.start()
 
-    def restart(self):
+    def restart(self, **kwargs):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
-        self.start_server()
+        self.start_server(**kwargs)
 
     def send(self, payload=None, signature=None, event="workflow_job"):
         body = json.dumps(self.payload if payload is None else payload).encode()
@@ -62,9 +66,60 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.send()[0], 202)
         request = self.upstream.call_args.args[0]
         self.assertEqual(json.loads(request.data), {"ref": "main"})
-        self.assertEqual(request.full_url,
-                         "https://api.github.com/repos/owner/bridge/actions/workflows/runner.yml/dispatches")
+        self.assertEqual(request.full_url, DISPATCH_URL)
         self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+
+    def test_parse_label_map(self):
+        self.assertEqual(parse_label_map(None), {"github-hosted": "github-hosted"})
+        self.assertEqual(parse_label_map(None, fallback_label="custom"), {"custom": "custom"})
+        self.assertEqual(parse_label_map(None, fallback_label=""), {})
+        self.assertEqual(
+            parse_label_map("ubuntu-latest, gitea-arm:ubuntu-24.04-arm, , bad:, :bad"),
+            {"ubuntu-latest": "ubuntu-latest", "gitea-arm": "ubuntu-24.04-arm"},
+        )
+        self.assertEqual(parse_label_map("dup:first, dup:second"), {"dup": "first"})
+        self.assertEqual(
+            parse_label_map(DEFAULT_RUNNER_LABELS),
+            {
+                "ubuntu-latest": "ubuntu-latest",
+                "ubuntu-24.04-arm": "ubuntu-24.04-arm",
+                "windows-latest": "windows-latest",
+                "macos-latest": "macos-latest",
+            },
+        )
+
+    def test_empty_labels_rejected(self):
+        with self.assertRaises(ValueError):
+            make_handler("test-secret", "test-token", "owner/bridge", "runner.yml",
+                         db_path=self.db_path, labels=" , ")
+
+    def test_multi_label_routing_and_input(self):
+        self.restart(labels="ubuntu-latest,gitea-arm:ubuntu-24.04-arm", input_name="runner")
+        self.payload["workflow_job"]["labels"] = ["other", "gitea-arm"]
+        self.assertEqual(self.send()[0], 202)
+        self.assertEqual(
+            json.loads(self.upstream.call_args.args[0].data),
+            {"ref": "main", "inputs": {"runner": "ubuntu-24.04-arm"}},
+        )
+
+        self.payload["workflow_job"]["id"] = 3
+        self.payload["workflow_job"]["labels"] = ["ubuntu-latest"]
+        self.assertEqual(self.send()[0], 202)
+        self.assertEqual(
+            json.loads(self.upstream.call_args.args[0].data),
+            {"ref": "main", "inputs": {"runner": "ubuntu-latest"}},
+        )
+
+        self.payload["workflow_job"]["id"] = 4
+        self.payload["workflow_job"]["labels"] = ["unknown"]
+        self.assertEqual(self.send(), (200, "ignored\n"))
+        self.assertEqual(self.upstream.call_count, 2)
+
+    def test_multi_label_without_input_name(self):
+        self.restart(labels="ubuntu-latest,windows-latest", input_name="")
+        self.payload["workflow_job"]["labels"] = ["windows-latest"]
+        self.assertEqual(self.send()[0], 202)
+        self.assertEqual(json.loads(self.upstream.call_args.args[0].data), {"ref": "main"})
 
     def test_invalid_signature(self):
         self.assertEqual(self.send(signature="bad")[0], 401)
@@ -91,8 +146,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.upstream.call_count, 2)
 
     def test_failure_not_cached_or_leaked(self):
-        self.upstream.side_effect = HTTPError("https://api.github.com", 403,
-                                              "private secret", {}, None)
+        self.upstream.side_effect = HTTPError(API_BASE, 403, "private secret", {}, None)
         status, message = self.send()
         self.assertEqual(status, 502)
         self.assertNotIn("private secret", message)
@@ -106,7 +160,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.upstream.call_count, 1)
 
     def test_ambiguous_failure_survives_restart(self):
-        for error in (TimeoutError(), HTTPError("https://api.github.com", 500, "secret", {}, None)):
+        for error in (TimeoutError(), HTTPError(API_BASE, 500, "secret", {}, None)):
             self.payload["workflow_job"]["id"] += 1
             self.upstream.side_effect = error
             self.assertEqual(self.send()[0], 502)
@@ -117,7 +171,7 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(self.upstream.call_count, calls)
 
     def test_crashed_pending_record_not_retried(self):
-        target = "https://api.github.com/repos/owner/bridge/actions/workflows/runner.yml/dispatches#main"
+        target = DISPATCH_URL + "#main"
         with sqlite3.connect(self.db_path) as db:
             db.execute("INSERT INTO dispatches VALUES (?, 1, 2, 1, 'pending')", (target,))
         self.restart()
@@ -125,7 +179,7 @@ class RelayTest(unittest.TestCase):
         self.upstream.assert_not_called()
 
     def test_rejection_can_retry_after_restart(self):
-        self.upstream.side_effect = HTTPError("https://api.github.com", 403, "secret", {}, None)
+        self.upstream.side_effect = HTTPError(API_BASE, 403, "secret", {}, None)
         self.assertEqual(self.send()[0], 502)
         self.restart()
         self.upstream.side_effect = None
