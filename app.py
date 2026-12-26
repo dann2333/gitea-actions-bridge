@@ -3,7 +3,11 @@ import hashlib
 import hmac
 import json
 import os
+import signal
 import sqlite3
+import sys
+import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
@@ -13,6 +17,21 @@ from urllib.request import Request, urlopen
 DEFAULT_RUNNER_LABELS = "ubuntu-latest,ubuntu-24.04-arm,windows-latest,macos-latest"
 DEFAULT_WORKFLOW = "runner.yml"
 DEFAULT_REF = "main"
+
+
+def _log(event, **fields):
+    """Emit concise, secret-free operational logs to stdout."""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    parts = [f"ts={ts}", f"event={event}"]
+    for key, value in fields.items():
+        parts.append(f"{key}={value}")
+    print(" ".join(parts), flush=True)
+
+
+def _connect(db_path):
+    db = sqlite3.connect(db_path, timeout=5)
+    db.execute("PRAGMA busy_timeout=5000")
+    return db
 
 
 def parse_label_map(raw_labels, fallback_label="github-hosted"):
@@ -68,14 +87,15 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
     label_map = parse_label_map(labels, fallback_label=label)
     if not label_map:
         raise ValueError("At least one runner label must be configured")
-    with closing(sqlite3.connect(db_path)) as db, db:
+    with closing(_connect(db_path)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute("""CREATE TABLE IF NOT EXISTS dispatches (
             target TEXT, repo INTEGER, job INTEGER, attempt INTEGER,
             state TEXT NOT NULL, PRIMARY KEY (target, repo, job, attempt)
         )""")
 
     def claim(key):
-        with closing(sqlite3.connect(db_path, timeout=5)) as db, db:
+        with closing(_connect(db_path)) as db, db:
             inserted = db.execute(
                 "INSERT OR IGNORE INTO dispatches VALUES (?, ?, ?, ?, 'pending')", key
             ).rowcount
@@ -86,7 +106,7 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
         return inserted, state
 
     def finish(key, accepted):
-        with closing(sqlite3.connect(db_path, timeout=5)) as db, db:
+        with closing(_connect(db_path)) as db, db:
             if accepted:
                 db.execute("UPDATE dispatches SET state='sent' "
                            "WHERE target=? AND repo=? AND job=? AND attempt=?", key)
@@ -120,13 +140,16 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
+                _log("invalid_content_length", status=400)
                 return self.reply(400, "invalid content length")
             if not 0 < length <= 1024 * 1024:
+                _log("invalid_body_size", status=413, length=length)
                 return self.reply(413, "invalid body size")
             body = self.rfile.read(length)
             expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
             signature = self.headers.get("X-Gitea-Signature", "")
             if not hmac.compare_digest(expected.encode(), signature.encode()):
+                _log("invalid_signature", status=401)
                 return self.reply(401, "invalid signature")
             if self.headers.get("X-Gitea-Event") != "workflow_job":
                 return self.reply(200, "ignored")
@@ -143,17 +166,23 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
                 if payload.get("action") != "queued" or matched_runner is None:
                     return self.reply(200, "ignored")
                 # Job identity catches repeated deliveries with new delivery IDs.
-                key = (target, int(payload["repository"]["id"]), int(job["id"]),
-                       int(job.get("run_attempt", 1)))
+                repo_id = int(payload["repository"]["id"])
+                job_id = int(job["id"])
+                attempt = int(job.get("run_attempt", 1))
+                key = (target, repo_id, job_id, attempt)
             except (ValueError, TypeError, KeyError, AttributeError):
+                _log("invalid_payload", status=400)
                 return self.reply(400, "invalid payload")
             try:
                 inserted, state = claim(key)
             except sqlite3.Error:
+                _log("db_unavailable", status=503, repo=repo_id, job=job_id, attempt=attempt)
                 return self.reply(503, "database unavailable")
             if not inserted:
                 if state == "sent":
+                    _log("duplicate", status=200, repo=repo_id, job=job_id, attempt=attempt)
                     return self.reply(200, "duplicate")
+                _log("pending_conflict", status=409, repo=repo_id, job=job_id, attempt=attempt)
                 return self.reply(409, "dispatch pending or uncertain; check GitHub before clearing record")
             dispatch_body = {"ref": ref}
             if input_name:
@@ -168,6 +197,8 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
             try:
                 with urlopen(request, timeout=10) as response:
                     if not 200 <= response.status < 300:
+                        _log("dispatch_uncertain", status=502, upstream=response.status,
+                             repo=repo_id, job=job_id, attempt=attempt)
                         return self.reply(502, "dispatch uncertain; check GitHub before clearing record")
             except HTTPError as error:
                 # Explicit client rejection can be retried after fixing the request.
@@ -176,22 +207,33 @@ def make_handler(secret, token, repository, workflow=DEFAULT_WORKFLOW, ref=DEFAU
                     try:
                         finish(key, False)
                     except sqlite3.Error:
+                        _log("db_cleanup_failed", status=503, upstream=error.code,
+                             repo=repo_id, job=job_id, attempt=attempt)
                         return self.reply(503, "database unavailable; check dispatch record")
+                    _log("github_rejected", status=502, upstream=error.code,
+                         repo=repo_id, job=job_id, attempt=attempt, runner=matched_runner)
                     return self.reply(502, "GitHub rejected dispatch; fix configuration before retrying")
+                _log("dispatch_uncertain", status=502, upstream=error.code,
+                     repo=repo_id, job=job_id, attempt=attempt)
                 return self.reply(502, "dispatch uncertain; check GitHub before clearing record")
             except (URLError, TimeoutError, OSError):
+                _log("dispatch_uncertain", status=502, reason="transport_error",
+                     repo=repo_id, job=job_id, attempt=attempt)
                 return self.reply(502, "dispatch uncertain; check GitHub before clearing record")
             try:
                 finish(key, True)
             except sqlite3.Error:
+                _log("db_commit_failed_after_accept", status=503,
+                     repo=repo_id, job=job_id, attempt=attempt)
                 return self.reply(503, "GitHub accepted dispatch but database update failed; do not retry blindly")
+            _log("dispatched", status=202, repo=repo_id, job=job_id, attempt=attempt, runner=matched_runner)
             self.reply(202, "dispatched")
 
     return Handler
 
 
-if __name__ == "__main__":
-    cfg = config_from_env()
+def run_server(cfg=None):
+    cfg = config_from_env() if cfg is None else cfg
     handler = make_handler(
         cfg["secret"],
         cfg["token"],
@@ -203,5 +245,28 @@ if __name__ == "__main__":
         labels=cfg["labels"],
         input_name=cfg["input_name"],
     )
-    print(f"Listening on {cfg['host']}:{cfg['port']}", flush=True)
-    ThreadingHTTPServer((cfg["host"], cfg["port"]), handler).serve_forever()
+    server = ThreadingHTTPServer((cfg["host"], cfg["port"]), handler)
+    shutdown_event = threading.Event()
+
+    def handle_signal(signum, _frame):
+        if shutdown_event.is_set():
+            return
+        shutdown_event.set()
+        _log("shutdown_requested", signal=signum)
+        # Call shutdown() from a separate thread to avoid deadlocking serve_forever().
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handle_signal)
+
+    _log("listening", host=cfg["host"], port=cfg["port"],
+         workflow=cfg["workflow"], ref=cfg["ref"])
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        _log("stopped")
+
+
+if __name__ == "__main__":
+    run_server()

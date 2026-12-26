@@ -12,7 +12,14 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
-from app import DEFAULT_RUNNER_LABELS, make_handler, parse_label_map
+from app import (
+    DEFAULT_REF,
+    DEFAULT_RUNNER_LABELS,
+    DEFAULT_WORKFLOW,
+    config_from_env,
+    make_handler,
+    parse_label_map,
+)
 
 API_BASE = "https://" + "api.github.com"
 DISPATCH_URL = API_BASE + "/repos/owner/bridge/actions/workflows/runner.yml/dispatches"
@@ -61,6 +68,61 @@ class RelayTest(unittest.TestCase):
         result = response.status, response.read().decode()
         connection.close()
         return result
+
+    def test_config_from_env_defaults(self):
+        cfg = config_from_env({
+            "WEBHOOK_SECRET": "s",
+            "GITHUB_TOKEN": "t",
+            "GITHUB_REPOSITORY": "owner/runner",
+        })
+        self.assertEqual(cfg["workflow"], DEFAULT_WORKFLOW)
+        self.assertEqual(cfg["ref"], DEFAULT_REF)
+        self.assertEqual(cfg["labels"], DEFAULT_RUNNER_LABELS)
+        self.assertEqual(cfg["input_name"], "runner")
+        self.assertEqual(cfg["host"], "0.0.0.0")
+        self.assertEqual(cfg["port"], 8080)
+        self.assertEqual(cfg["db_path"], "bridge.db")
+
+    def test_config_from_env_overrides_and_legacy_label(self):
+        cfg = config_from_env({
+            "WEBHOOK_SECRET": "s",
+            "GITHUB_TOKEN": "t",
+            "GITHUB_REPOSITORY": "owner/runner",
+            "GITHUB_WORKFLOW": "custom.yml",
+            "GITHUB_REF": "dev",
+            "RUNNER_LABEL": "legacy-only",
+            "RUNNER_INPUT_NAME": "",
+            "HOST": "127.0.0.1",
+            "PORT": "9090",
+            "SQLITE_PATH": "/tmp/custom.db",
+        })
+        self.assertEqual(cfg["workflow"], "custom.yml")
+        self.assertEqual(cfg["ref"], "dev")
+        self.assertEqual(cfg["labels"], "legacy-only")
+        self.assertEqual(cfg["input_name"], "")
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertEqual(cfg["port"], 9090)
+        self.assertEqual(cfg["db_path"], "/tmp/custom.db")
+
+        cfg_precedence = config_from_env({
+            "WEBHOOK_SECRET": "s",
+            "GITHUB_TOKEN": "t",
+            "GITHUB_REPOSITORY": "owner/runner",
+            "RUNNER_LABELS": "ubuntu-latest,macos-latest",
+            "RUNNER_LABEL": "legacy-only",
+        })
+        self.assertEqual(cfg_precedence["labels"], "ubuntu-latest,macos-latest")
+
+    def test_config_from_env_missing_required(self):
+        with self.assertRaises(SystemExit) as ctx:
+            config_from_env({"WEBHOOK_SECRET": "s"})
+        self.assertIn("GITHUB_TOKEN", str(ctx.exception))
+        self.assertIn("GITHUB_REPOSITORY", str(ctx.exception))
+
+    def test_sqlite_wal_mode_enabled(self):
+        with sqlite3.connect(self.db_path) as db:
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
 
     def test_dispatch_only_fixed_ref(self):
         self.assertEqual(self.send()[0], 202)
