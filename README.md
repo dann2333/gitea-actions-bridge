@@ -60,7 +60,7 @@ Gitea 仓库设置 → Webhooks → Gitea：
 - 明确的 GitHub 4xx 拒绝（408 除外）释放记录，修正配置后可重投。不自动重试。超时、网络错误、5xx、进程崩溃或成功后落库失败会留下 `pending`，再次投递返回 409，**不会自动再次触发**。
 - `pending` 不能证明 GitHub 已接收，也不能证明未接收。SQLite 与 GitHub API 没有共同事务，这不是 exactly-once。先核对 GitHub 运行记录，再决定处理：已触发则标记 `sent`；确认未触发才删除该记录并从 Gitea 重投。无法确认时保留，不能盲目清库。
 - 捕获 `SIGTERM` / `SIGINT` 优雅停止，尽量避免容器停止时截断正在请求的线程。
-- 仅输出不含密钥/请求体的精简结构化状态日志（`event`、`status`、`repo`、`job`、`attempt`、`upstream`）。只接受你自己的可信仓库，服务放在反向代理后。
+- 仅输出不含密钥/请求体的精简结构化状态日志（`event`、`status`、`repo`、`job`、`attempt`、`runner`、`upstream` 等）。只接受你自己的可信仓库，服务放在反向代理后。
 - Runner 根据作用域和标签领取任务，不保证某次 webhook 创建的 Runner 恰好领取该 job。目标 runner workflow 应有空闲超时，处理完即退出。
 - 这不会改变 GitHub Actions 的条款或配额；不要把它作为与目标 GitHub 项目无关的通用算力池。
 

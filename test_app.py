@@ -2,10 +2,15 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
+import signal
+import subprocess
+import sys
 import threading
 import tempfile
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import unittest
 from http.server import ThreadingHTTPServer
@@ -119,10 +124,24 @@ class RelayTest(unittest.TestCase):
         self.assertIn("GITHUB_TOKEN", str(ctx.exception))
         self.assertIn("GITHUB_REPOSITORY", str(ctx.exception))
 
+    def test_config_strips_whitespace_input_name_and_validates_repo(self):
+        cfg = config_from_env({
+            "WEBHOOK_SECRET": "s",
+            "GITHUB_TOKEN": "t",
+            "GITHUB_REPOSITORY": "owner/runner",
+            "RUNNER_INPUT_NAME": "   ",
+        })
+        self.assertEqual(cfg["input_name"], "")
+        for bad_repo in ("owner", "owner/", "/repo", "a/b/c"):
+            with self.assertRaises(ValueError):
+                make_handler("s", "t", bad_repo, db_path=self.db_path)
+
     def test_sqlite_wal_mode_enabled(self):
-        with sqlite3.connect(self.db_path) as db:
+        with closing(sqlite3.connect(self.db_path, timeout=5)) as db:
             mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+            busy_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
         self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(busy_timeout, 5000)
 
     def test_dispatch_only_fixed_ref(self):
         self.assertEqual(self.send()[0], 202)
@@ -234,7 +253,7 @@ class RelayTest(unittest.TestCase):
 
     def test_crashed_pending_record_not_retried(self):
         target = DISPATCH_URL + "#main"
-        with sqlite3.connect(self.db_path) as db:
+        with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("INSERT INTO dispatches VALUES (?, 1, 2, 1, 'pending')", (target,))
         self.restart()
         self.assertEqual(self.send()[0], 409)
@@ -318,6 +337,36 @@ class RelayTest(unittest.TestCase):
         response = connection.getresponse()
         self.assertEqual((response.status, response.read()), (200, b"ok\n"))
         connection.close()
+
+    def test_run_server_graceful_sigterm(self):
+        env = dict(
+            os.environ,
+            WEBHOOK_SECRET="s",
+            GITHUB_TOKEN="t",
+            GITHUB_REPOSITORY="owner/bridge",
+            HOST="127.0.0.1",
+            PORT="0",
+            SQLITE_PATH=str(Path(self.temp.name) / "sigterm.db"),
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(Path(__file__).resolve().parent / "app.py")],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            listening_line = proc.stdout.readline()
+            self.assertIn("event=listening", listening_line)
+            proc.send_signal(signal.SIGTERM)
+            rest, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=err)
+            self.assertIn("event=shutdown_requested", rest)
+            self.assertIn("event=stopped", rest)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
